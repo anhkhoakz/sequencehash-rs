@@ -1,50 +1,103 @@
-use crypto_common::BlockSizeUser;
-use digest::Digest;
+// SPDX-FileCopyrightText: 2026 Trail of Bits
+// SPDX-FileCopyrightText: 2026 anhkhoakz
+// SPDX-License-Identifier: Apache-2.0
 
-// Function identifiers: currently only defined for SequenceHash and SequenceMAC
-pub const FUNC_ID_SEQMAC: u128 = 1;
-pub const FUNC_ID_SEQHSH: u128 = 2;
+//! Encoding, padding, and key-derivation helpers shared by
+//! [`SequenceHash`](crate::SequenceHash) and [`SequenceMAC`](crate::SequenceMAC).
+//!
+//! The constants and functions in this module implement the `EncodeMSBF`,
+//! `EncodeLSBF`, `Encode`, `Pad`, and `Derive` helpers of the
+//! [C2SP SequenceHash specification](https://c2sp.org/sequencehash).
 
-// Key derivation tweaks
-pub const TWEAK_KEY_INNER: u8 = 0x55;
-pub const TWEAK_KEY_OUTER: u8 = 0xaa;
+use sha2::{Digest, digest::block_api::BlockSizeUser};
+use zeroize::{Zeroize, Zeroizing};
 
-// Header block starting values
-pub const INIT_INNER: &str = "SEQHSH_I";
-pub const INIT_OUTER: &str = "SEQHSH_O";
+/// Function indicator for [`SequenceMAC`](crate::SequenceMAC) (`F_SEQMAC = 1`).
+pub(crate) const FUNC_ID_SEQMAC: u128 = 1;
 
-// Header sizes
-pub const OUTER_HEADER_SIZE: usize = 56;
-pub const INNER_HEADER_SIZE: usize = 40;
+/// Function indicator for [`SequenceHash`](crate::SequenceHash) (`F_SEQHSH = 2`).
+pub(crate) const FUNC_ID_SEQHSH: u128 = 2;
 
-// SequenceMAC specification says keys must be at least 32 bytes
-pub const MIN_KEY_LEN: usize = 32;
+/// Tweak byte XORed into the derived inner key block (`0x55`).
+pub(crate) const TWEAK_KEY_INNER: u8 = 0x55;
 
+/// Tweak byte XORed into the derived outer key block (`0xaa`).
+pub(crate) const TWEAK_KEY_OUTER: u8 = 0xaa;
 
-// Encoding function
-pub fn encode_int_msbf(x: u128) -> [u8; 16] {
+/// Tweak byte XORed into the derived customizer block (`0x00`).
+pub(crate) const TWEAK_CUSTOMIZER: u8 = 0x00;
+
+/// Domain separator prefix of the inner header block.
+pub(crate) const INIT_INNER: &[u8] = b"SEQHSH_I";
+
+/// Domain separator prefix of the outer header block.
+pub(crate) const INIT_OUTER: &[u8] = b"SEQHSH_O";
+
+/// Length of the unpadded inner header (8 + 16 + 16 bytes).
+pub(crate) const INNER_HEADER_SIZE: usize = 40;
+
+/// Length of the unpadded outer header (8 + 16 + 16 + 16 bytes).
+pub(crate) const OUTER_HEADER_SIZE: usize = 56;
+
+/// Minimum SequenceMAC key length in bytes, required by the specification.
+pub const MIN_MAC_KEY_LEN: usize = 32;
+
+/// `EncodeMSBF`: encodes `x` as a 16-byte, most-significant-byte-first integer.
+pub(crate) fn encode_int_msbf(x: u128) -> [u8; 16] {
     x.to_be_bytes()
 }
 
-pub fn encode_int_lsbf(x: u128) -> [u8; 16] {
+/// `EncodeLSBF`: encodes `x` as a 16-byte, least-significant-byte-first integer.
+pub(crate) fn encode_int_lsbf(x: u128) -> [u8; 16] {
     x.to_le_bytes()
 }
 
-pub fn pad(data: impl AsRef<[u8]>, block_size: usize) -> Vec<u8> {
-    let mut block_count = data.as_ref().len().div_ceil(block_size);
+/// `Pad`: zero-pads `data` on the right to a positive multiple of `block_size`.
+///
+/// The empty input is padded to one full block of zeroes, and input that is
+/// already a non-empty multiple of `block_size` is returned unchanged.
+pub(crate) fn pad(data: &[u8], block_size: usize) -> Vec<u8> {
+    let mut block_count = data.len().div_ceil(block_size);
     if block_count == 0 {
         block_count = 1;
     }
-    let mut padded: Vec<u8> = vec![0x00u8; block_size * block_count];
-    let end = data.as_ref().len();
-    padded[0..end].copy_from_slice(data.as_ref());
-
+    let mut padded = vec![0u8; block_size * block_count];
+    padded[..data.len()].copy_from_slice(data);
     padded
 }
 
-pub fn derive_value<T: BlockSizeUser + Digest>(value: &[u8], tweak: u8) -> Vec<u8> {
-    let mut derived = if value.len() > T::block_size() { T::digest(value).to_vec() } else { Vec::from(value) };
-    derived = pad(&derived, T::block_size());
+/// `Derive`: turns `value` into a padded key or customizer block.
+///
+/// Inputs no longer than the hash block size are zero-padded to the block
+/// size; longer inputs are hashed first and then padded. The first byte of
+/// the result is XORed with `tweak`.
+///
+/// The returned buffer is [`Zeroizing`](zeroize::Zeroizing) so that derived
+/// key material is wiped when it goes out of scope.
+pub(crate) fn derive_value<H: BlockSizeUser + Digest>(
+    value: &[u8],
+    tweak: u8,
+) -> Zeroizing<Vec<u8>> {
+    let block_size = H::block_size();
+
+    let mut derived: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+    if value.len() > block_size {
+        let mut hashed = H::digest(value);
+        derived.extend_from_slice(&hashed);
+        // Wipe the temporary digest output; `Zeroize` for slices performs
+        // volatile writes, so the wipe cannot be optimized away.
+        hashed[..].zeroize();
+    } else {
+        derived.extend_from_slice(value);
+    }
+
+    // `Pad` to a positive multiple of the block size, in place.
+    let mut target = derived.len().div_ceil(block_size) * block_size;
+    if target == 0 {
+        target = block_size;
+    }
+    derived.resize(target, 0);
+
     derived[0] ^= tweak;
     derived
 }

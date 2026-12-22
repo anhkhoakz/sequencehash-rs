@@ -1,114 +1,267 @@
-use crypto_common::BlockSizeUser;
-use digest::Digest;
+// SPDX-FileCopyrightText: 2026 Trail of Bits
+// SPDX-FileCopyrightText: 2026 anhkhoakz
+// SPDX-License-Identifier: Apache-2.0
 
+//! The shared `SequenceFunction` construction behind
+//! [`SequenceHash`](crate::SequenceHash) and [`SequenceMAC`](crate::SequenceMAC).
+
+use sha2::{Digest, digest::block_api::BlockSizeUser};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::SequenceError;
 use crate::common;
 
+/// Core state of one SequenceFunction instance.
+///
+/// Holds the running inner hash, the fixed outer hash prefix
+/// (`K_O`), and the initial inner state used by [`Self::reset`].
 #[derive(Clone)]
-pub struct SequenceFunc<T> {
-    inner: T,
-    outer: T,
-    inner_init: T,
-    outer_init: T,
+pub(crate) struct SequenceFunc<H> {
+    /// Inner hash over `K_I || HeaderI || Encode(M_1) || ... || Encode(M_n)`.
+    inner: H,
+    /// Outer hash prefix over `K_O`; never mutated after construction,
+    /// because the outer hash is only finalized in `result*`.
+    outer: H,
+    /// Snapshot of `inner` right after `K_I || HeaderI`, for `reset`.
+    inner_init: H,
+    /// Length of the key in bytes, committed to both headers.
     key_len: u128,
+    /// Function indicator (`F_SEQHSH` or `F_SEQMAC`).
     func_id: u128,
+    /// Number of items added so far (`n`).
     count: u128,
 }
 
-impl<T: BlockSizeUser + Clone + Digest> SequenceFunc<T> {
-    fn get_inner_header(func_id: u128, key_len: u128) -> Vec<u8> {
-        let mut header: Vec<u8> = Vec::with_capacity(common::INNER_HEADER_SIZE);
-        header.extend_from_slice(common::INIT_INNER.as_bytes());
+impl<H: BlockSizeUser + Clone + Digest> SequenceFunc<H> {
+    /// `HeaderI(b, F, K) = Pad('SEQHSH_I' || EncodeMSBF(F) || EncodeMSBF(len(K)), b)`.
+    fn inner_header(func_id: u128, key_len: u128) -> Vec<u8> {
+        let mut header = Vec::with_capacity(common::INNER_HEADER_SIZE);
+        header.extend_from_slice(common::INIT_INNER);
         header.extend_from_slice(&common::encode_int_msbf(func_id));
         header.extend_from_slice(&common::encode_int_msbf(key_len));
-        common::pad(header, T::block_size())
+        common::pad(&header, H::block_size())
     }
 
-    fn get_outer_header(&self, customizer: &impl AsRef<[u8]>) -> Vec<u8> {
-        let mut header: Vec<u8> = Vec::with_capacity(common::OUTER_HEADER_SIZE);
-        header.extend_from_slice(common::INIT_OUTER.as_bytes());
+    /// `HeaderO(b, F, S, K) = Pad('SEQHSH_O' || EncodeMSBF(F) || EncodeMSBF(len(S)) || EncodeMSBF(len(K)), b)`.
+    fn outer_header(&self, customizer: &[u8]) -> Vec<u8> {
+        let mut header = Vec::with_capacity(common::OUTER_HEADER_SIZE);
+        header.extend_from_slice(common::INIT_OUTER);
         header.extend_from_slice(&common::encode_int_msbf(self.func_id));
-        header.extend_from_slice(&common::encode_int_msbf(customizer.as_ref().len() as u128));
+        header.extend_from_slice(&common::encode_int_msbf(customizer.len() as u128));
         header.extend_from_slice(&common::encode_int_msbf(self.key_len));
-        common::pad(header, T::block_size())
+        common::pad(&header, H::block_size())
     }
 
-    pub fn new(fn_id: u128, key: &impl AsRef<[u8]>) -> Self {
-        let key_len = key.as_ref().len() as u128;
+    /// Initializes the inner and outer hash states for `func_id` and `key`.
+    ///
+    /// Derived key blocks are zeroized as soon as they have been absorbed.
+    pub(crate) fn new(func_id: u128, key: &[u8]) -> Self {
+        let key_len = key.len() as u128;
 
-        // First, set up the inner hash: derive the inner key, compute the header
-        let key_inner = common::derive_value::<T>(key.as_ref(), common::TWEAK_KEY_INNER);
-        let hdr_inner = Self::get_inner_header(fn_id, key_len);
-        let mut inner_hash = T::new();
-        inner_hash.update(&key_inner);
-        inner_hash.update(&hdr_inner);
+        // Inner hash: absorb K_I, then HeaderI.
+        let mut inner = H::new();
+        {
+            let key_inner: Zeroizing<Vec<u8>> =
+                common::derive_value::<H>(key, common::TWEAK_KEY_INNER);
+            inner.update(&key_inner[..]);
+        }
+        inner.update(Self::inner_header(func_id, key_len));
 
-        // Then set up the outer hash
-        let key_outer = common::derive_value::<T>(key.as_ref(), common::TWEAK_KEY_OUTER);
-        let mut outer_hash = T::new();
-        outer_hash.update(&key_outer);
+        // Outer hash: absorb K_O. The rest of the outer input depends on the
+        // customization string and is assembled in `result_with_customizer`.
+        let mut outer = H::new();
+        {
+            let key_outer: Zeroizing<Vec<u8>> =
+                common::derive_value::<H>(key, common::TWEAK_KEY_OUTER);
+            outer.update(&key_outer[..]);
+        }
 
-        SequenceFunc {
-            inner: inner_hash.clone(),
-            outer: outer_hash.clone(),
-            inner_init: inner_hash.clone(),
-            outer_init: outer_hash.clone(),
-            key_len: key_len,
-            func_id: fn_id,
-            count: 0u128,
+        Self {
+            inner_init: inner.clone(),
+            inner,
+            outer,
+            key_len,
+            func_id,
+            count: 0,
         }
     }
 
-    pub fn add(&mut self, data: &impl AsRef<[u8]>) {
+    /// Appends one item as `data || EncodeLSBF(len(data))` to the inner hash.
+    ///
+    /// Fails with [`SequenceError::TooManyItems`] when the sequence already
+    /// holds the maximum of `2^128 - 1` items. On failure the state is left
+    /// unchanged.
+    pub(crate) fn add(&mut self, data: &[u8]) -> Result<(), SequenceError> {
         if self.count == u128::MAX {
-            panic!("Too many elements hashed")
+            return Err(SequenceError::TooManyItems);
         }
-        self.inner.update(data.as_ref());
-        self.inner.update(&common::encode_int_lsbf(data.as_ref().len() as u128));
-        self.count += 1u128;
+        self.inner.update(data);
+        self.inner
+            .update(common::encode_int_lsbf(data.len() as u128));
+        self.count += 1;
+        Ok(())
     }
 
-    pub fn result_with_customizer(&self, customizer: &impl AsRef<[u8]>) -> Vec<u8> {
-        let mut result: Vec<u8> = Vec::with_capacity(<T as Digest>::output_size());
+    /// Computes the final digest for the given customization string.
+    ///
+    /// Does not modify any stored state, so it may be called repeatedly and
+    /// with different customization strings.
+    pub(crate) fn result_with_customizer(&self, customizer: &[u8]) -> Vec<u8> {
+        let mut inner_hash = self.inner.clone().finalize();
 
-        let inner_hash = self.inner.clone().finalize();
+        let outer_header = self.outer_header(customizer);
+        let customizer_block = common::derive_value::<H>(customizer, common::TWEAK_CUSTOMIZER);
 
-        let outer_header = self.get_outer_header(&customizer.as_ref());
-        let customizer_block = common::derive_value::<T>(&customizer.as_ref(), 0);
+        let mut outer = self.outer.clone();
+        outer.update(&outer_header);
+        outer.update(&customizer_block[..]);
+        outer.update(common::encode_int_msbf(self.count));
+        outer.update(common::encode_int_msbf(<H as Digest>::output_size() as u128));
+        outer.update(&inner_hash);
+        let output = outer.finalize().to_vec();
 
-        let mut outer_copy = self.outer.clone();
-        outer_copy.update(outer_header);
-        outer_copy.update(customizer_block);
-        outer_copy.update(&common::encode_int_msbf(self.count));
-        outer_copy.update(&common::encode_int_msbf(<T as Digest>::output_size() as u128));
-        outer_copy.update(&inner_hash);
-
-        result.extend_from_slice(&outer_copy.finalize());
-        result
+        // The inner hash commits to key material for SequenceMAC; wipe our
+        // copy once it has been absorbed by the outer hash.
+        inner_hash[..].zeroize();
+        output
     }
 
-    pub fn result(&self) -> Vec<u8> {
+    /// Computes the final digest with the empty customization string.
+    pub(crate) fn result(&self) -> Vec<u8> {
         self.result_with_customizer(&[])
     }
 
-    pub fn reset(&mut self) {
+    /// Restores the inner hash to `K_I || HeaderI` and resets the item count.
+    ///
+    /// The outer state never changes after construction and is not touched.
+    pub(crate) fn reset(&mut self) {
         self.inner = self.inner_init.clone();
-        self.outer = self.outer_init.clone();
         self.count = 0;
     }
 
-    pub fn block_size(&self) -> usize {
-        <T as BlockSizeUser>::block_size()
+    /// Block size `b` of the underlying hash.
+    pub(crate) fn block_size(&self) -> usize {
+        H::block_size()
     }
 
-    pub fn output_size(&self) -> usize {
-        <T as Digest>::output_size()
+    /// Output length `L` of the underlying hash, and of the digest.
+    pub(crate) fn output_size(&self) -> usize {
+        <H as Digest>::output_size()
+    }
+
+    /// Test-only access to the finalized inner hash (for known-answer tests).
+    #[cfg(test)]
+    pub(crate) fn inner_digest(&self) -> Vec<u8> {
+        self.inner.clone().finalize().to_vec()
+    }
+
+    /// Test-only access to the inner header block (for known-answer tests).
+    #[cfg(test)]
+    pub(crate) fn inner_header_bytes(&self) -> Vec<u8> {
+        Self::inner_header(self.func_id, self.key_len)
+    }
+
+    /// Test-only access to the outer header block (for known-answer tests).
+    #[cfg(test)]
+    pub(crate) fn outer_header_bytes(&self, customizer: &[u8]) -> Vec<u8> {
+        self.outer_header(customizer)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn test_kat_hash() {
+    use sha2::Sha256;
 
+    use super::*;
+    use crate::common::{FUNC_ID_SEQHSH, MIN_MAC_KEY_LEN};
+
+    /// A failed `add` must leave the inner state and the count untouched.
+    #[test]
+    fn counter_overflow_leaves_state_unchanged() {
+        let mut func: SequenceFunc<Sha256> = SequenceFunc::new(FUNC_ID_SEQHSH, &[]);
+        func.count = u128::MAX;
+
+        let before = func.inner_digest();
+        let err = func.add(b"one more item").unwrap_err();
+
+        assert_eq!(err, SequenceError::TooManyItems);
+        assert_eq!(func.count, u128::MAX);
+        assert_eq!(func.inner_digest(), before);
+    }
+
+    /// The item count reaching the maximum is observable through the result,
+    /// and further items are rejected.
+    #[test]
+    fn accepts_up_to_max_items() {
+        let mut func: SequenceFunc<Sha256> = SequenceFunc::new(FUNC_ID_SEQHSH, &[]);
+        func.count = u128::MAX - 1;
+        assert!(func.add(b"last").is_ok());
+        assert_eq!(func.count, u128::MAX);
+        assert!(func.add(b"too many").is_err());
+    }
+
+    /// `derive_value` follows the specification's `Derive` function.
+    #[test]
+    fn derive_value_matches_spec_examples() {
+        // Derive('', SHA-256, 0x00) is one full block of zeroes.
+        let d = common::derive_value::<Sha256>(&[], 0x00);
+        assert_eq!(d.len(), 64);
+        assert!(d.iter().all(|&b| b == 0));
+
+        // Derive of exactly one block: padded, first byte XORed with 0xff.
+        let w = [0x57u8; 64];
+        let d = common::derive_value::<Sha256>(&w, 0xff);
+        assert_eq!(d.len(), 64);
+        assert_eq!(d[0], 0x57 ^ 0xff);
+        assert!(d[1..].iter().all(|&b| b == 0x57));
+
+        // Derive of a longer-than-block input: hashed, then padded, with
+        // the tweak XORed into the first byte of the padded block.
+        let w = [0x57u8; 65];
+        let d = common::derive_value::<Sha256>(&w, 0x5a);
+        let hashed = Sha256::digest(w);
+        assert_eq!(d.len(), 64);
+        assert_eq!(&d[1..32], &hashed[1..32]);
+        assert!(d[32..].iter().all(|&b| b == 0));
+        assert_eq!(d[0], hashed[0] ^ 0x5a);
+    }
+
+    /// Header blocks match `HeaderI` / `HeaderO` from the specification.
+    #[test]
+    fn header_blocks_match_spec_worked_example() {
+        // SequenceHash worked example: F = 2, K empty.
+        let func: SequenceFunc<Sha256> = SequenceFunc::new(FUNC_ID_SEQHSH, &[]);
+        let expected_inner: [u8; 64] = [
+            0x53, 0x45, 0x51, 0x48, 0x53, 0x48, 0x5f, 0x49, // 'SEQHSH_I'
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // F = 2
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, // len(K) = 0
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, // padding
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        assert_eq!(func.inner_header_bytes(), expected_inner);
+
+        let expected_outer: [u8; 64] = [
+            0x53, 0x45, 0x51, 0x48, 0x53, 0x48, 0x5f, 0x4f, // 'SEQHSH_O'
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // F = 2
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, // len(S) = 0
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, // len(K) = 0
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, // padding
+        ];
+        assert_eq!(func.outer_header_bytes(&[]), expected_outer);
+    }
+
+    /// The MAC worked example from the specification uses a 32-byte key.
+    #[test]
+    fn min_mac_key_is_32() {
+        assert_eq!(MIN_MAC_KEY_LEN, 32);
+        let key = [0x27u8; 32];
+        let func: SequenceFunc<Sha256> = SequenceFunc::new(crate::common::FUNC_ID_SEQMAC, &key);
+        assert_eq!(func.key_len, 32);
     }
 }

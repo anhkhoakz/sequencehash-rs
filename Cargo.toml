@@ -1,11 +1,24 @@
 [package]
-name = "sequencehash"
-version = "0.1.0"
-edition = "2024"
+    name          = "sequencehash"
+    version       = "0.1.0"
+    edition       = "2024"
+    description   = "SequenceHash and SequenceMAC: unambiguous hashing and MACing of sequences of bytestrings (C2SP)"
+    documentation = "https://docs.rs/sequence-hash"
+    repository    = "https://github.com/anhkhoakz/sequencehash-rs"
+    license       = "Apache-2.0"
+
+    [package.metadata.upstream]
+        name = "C2SP SequenceHash"
+        url  = "https://c2sp.org/sequencehash"
 
 [dependencies]
-crypto-common = "0.1.6"
-digest = "0.10.7"
+    sha2    = { version = "0.11", features = ["zeroize"] }
+    zeroize = "1.9"
 
 [dev-dependencies]
-sha2 = "0.10.9"
+    serde      = { version = "1", features = ["derive"] }
+    serde_json = "1"
+
+[profile.release]
+    lto           = "thin"
+    codegen-units = 1
