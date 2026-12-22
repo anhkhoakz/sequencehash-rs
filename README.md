@@ -7,7 +7,6 @@ Rust implementation of **SequenceHash** and **SequenceMAC** — unambiguous, len
 - Implements C2SP SequenceHash **v1.0.0** (`F_SEQHSH = 2`, `F_SEQMAC = 1`).
 - Edition 2024; built and tested with Rust 1.100+.
 - Tested against all official SHA-256 and SHA-512 [CCTV test vectors](https://github.com/C2SP/CCTV/tree/main/sequencehash) (1,536 vectors, including intermediate values).
-- The API is not yet stabilized; no releases or CI status are claimed.
 
 ## Overview
 
@@ -35,7 +34,7 @@ Both functions are generic over the underlying hash function — this crate is a
 
 ```toml
 [dependencies]
-sequencehash = { git = "https://github.com/anhkhoakz/sequencehash-rs" }
+sequencehash = "0.1"
 sha2 = "0.11"
 ```
 
