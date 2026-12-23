@@ -1,6 +1,6 @@
 [package]
     name          = "sequencehash"
-    version       = "0.1.1"
+    version       = "0.2.0"
     edition       = "2024"
     description   = "SequenceHash and SequenceMAC: unambiguous hashing and MACing of sequences of bytestrings (C2SP)"
     documentation = "https://docs.rs/sequencehash"
