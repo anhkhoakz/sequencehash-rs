@@ -5,8 +5,8 @@
 //! The shared `SequenceFunction` construction behind
 //! [`SequenceHash`](crate::SequenceHash) and [`SequenceMAC`](crate::SequenceMAC).
 
-use sha2::{Digest, digest::block_api::BlockSizeUser};
-use zeroize::{Zeroize, Zeroizing};
+use digest::{Digest, block_api::BlockSizeUser};
+use zeroize::Zeroize;
 
 use crate::SequenceError;
 use crate::common;
@@ -35,21 +35,29 @@ pub(crate) struct SequenceFunc<H> {
 impl<H: BlockSizeUser + Clone + Digest> SequenceFunc<H> {
     /// `HeaderI(b, F, K) = Pad('SEQHSH_I' || EncodeMSBF(F) || EncodeMSBF(len(K)), b)`.
     fn inner_header(func_id: u128, key_len: u128) -> Vec<u8> {
-        let mut header = Vec::with_capacity(common::INNER_HEADER_SIZE);
+        let block_size = H::block_size();
+
+        let mut header =
+            Vec::with_capacity(common::padded_len(common::INNER_HEADER_SIZE, block_size));
+
         header.extend_from_slice(common::INIT_INNER);
         header.extend_from_slice(&common::encode_int_msbf(func_id));
         header.extend_from_slice(&common::encode_int_msbf(key_len));
-        common::pad(&header, H::block_size())
+        common::pad(header, block_size)
     }
 
     /// `HeaderO(b, F, S, K) = Pad('SEQHSH_O' || EncodeMSBF(F) || EncodeMSBF(len(S)) || EncodeMSBF(len(K)), b)`.
     fn outer_header(&self, customizer: &[u8]) -> Vec<u8> {
-        let mut header = Vec::with_capacity(common::OUTER_HEADER_SIZE);
+        let block_size = H::block_size();
+
+        let mut header =
+            Vec::with_capacity(common::padded_len(common::INNER_HEADER_SIZE, block_size));
+
         header.extend_from_slice(common::INIT_OUTER);
         header.extend_from_slice(&common::encode_int_msbf(self.func_id));
         header.extend_from_slice(&common::encode_int_msbf(customizer.len() as u128));
         header.extend_from_slice(&common::encode_int_msbf(self.key_len));
-        common::pad(&header, H::block_size())
+        common::pad(header, block_size)
     }
 
     /// Initializes the inner and outer hash states for `func_id` and `key`.
@@ -60,21 +68,22 @@ impl<H: BlockSizeUser + Clone + Digest> SequenceFunc<H> {
 
         // Inner hash: absorb K_I, then HeaderI.
         let mut inner = H::new();
-        {
-            let key_inner: Zeroizing<Vec<u8>> =
-                common::derive_value::<H>(key, common::TWEAK_KEY_INNER);
-            inner.update(&key_inner[..]);
-        }
-        inner.update(Self::inner_header(func_id, key_len));
 
         // Outer hash: absorb K_O. The rest of the outer input depends on the
         // customization string and is assembled in `result_with_customizer`.
         let mut outer = H::new();
+
         {
-            let key_outer: Zeroizing<Vec<u8>> =
-                common::derive_value::<H>(key, common::TWEAK_KEY_OUTER);
-            outer.update(&key_outer[..]);
+            let mut key_block = common::derive_value::<H>(key, common::TWEAK_KEY_INNER);
+
+            inner.update(&key_block[..]);
+
+            key_block[0] ^= common::TWEAK_KEY_INNER ^ common::TWEAK_KEY_OUTER;
+
+            outer.update(&key_block[..]);
         }
+
+        inner.update(Self::inner_header(func_id, key_len));
 
         Self {
             inner_init: inner.clone(),
@@ -92,13 +101,16 @@ impl<H: BlockSizeUser + Clone + Digest> SequenceFunc<H> {
     /// holds the maximum of `2^128 - 1` items. On failure the state is left
     /// unchanged.
     pub(crate) fn add(&mut self, data: &[u8]) -> Result<(), SequenceError> {
-        if self.count == u128::MAX {
-            return Err(SequenceError::TooManyItems);
-        }
+        let next_count = self
+            .count
+            .checked_add(1)
+            .ok_or(SequenceError::TooManyItems)?;
+
         self.inner.update(data);
         self.inner
             .update(common::encode_int_lsbf(data.len() as u128));
-        self.count += 1;
+
+        self.count = next_count;
         Ok(())
     }
 
@@ -205,15 +217,14 @@ mod tests {
     fn derive_value_matches_spec_examples() {
         // Derive('', SHA-256, 0x00) is one full block of zeroes.
         let d = common::derive_value::<Sha256>(&[], 0x00);
-        assert_eq!(d.len(), 64);
-        assert!(d.iter().all(|&b| b == 0));
+        assert_eq!(d.as_slice(), &[0u8; 64]);
 
         // Derive of exactly one block: padded, first byte XORed with 0xff.
         let w = [0x57u8; 64];
         let d = common::derive_value::<Sha256>(&w, 0xff);
         assert_eq!(d.len(), 64);
         assert_eq!(d[0], 0x57 ^ 0xff);
-        assert!(d[1..].iter().all(|&b| b == 0x57));
+        assert_eq!(&d[1..], &[0x57; 63]);
 
         // Derive of a longer-than-block input: hashed, then padded, with
         // the tweak XORed into the first byte of the padded block.
@@ -222,7 +233,7 @@ mod tests {
         let hashed = Sha256::digest(w);
         assert_eq!(d.len(), 64);
         assert_eq!(&d[1..32], &hashed[1..32]);
-        assert!(d[32..].iter().all(|&b| b == 0));
+        assert_eq!(&d[32..], &[0u8; 32]);
         assert_eq!(d[0], hashed[0] ^ 0x5a);
     }
 

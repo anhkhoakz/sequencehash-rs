@@ -9,7 +9,7 @@
 //! `EncodeLSBF`, `Encode`, `Pad`, and `Derive` helpers of the
 //! [C2SP SequenceHash specification](https://c2sp.org/sequencehash).
 
-use sha2::{Digest, digest::block_api::BlockSizeUser};
+use digest::{Digest, block_api::BlockSizeUser};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Function indicator for [`SequenceMAC`](crate::SequenceMAC) (`F_SEQMAC = 1`).
@@ -36,9 +36,6 @@ pub(crate) const INIT_OUTER: &[u8] = b"SEQHSH_O";
 /// Length of the unpadded inner header (8 + 16 + 16 bytes).
 pub(crate) const INNER_HEADER_SIZE: usize = 40;
 
-/// Length of the unpadded outer header (8 + 16 + 16 + 16 bytes).
-pub(crate) const OUTER_HEADER_SIZE: usize = 56;
-
 /// Minimum SequenceMAC key length in bytes, required by the specification.
 pub const MIN_MAC_KEY_LEN: usize = 32;
 
@@ -52,18 +49,30 @@ pub(crate) fn encode_int_lsbf(x: u128) -> [u8; 16] {
     x.to_le_bytes()
 }
 
+/// Returns the smallest positive multiple of `block_size` that can hold `len` bytes.
+///
+/// An empty input requires one full block. A length that is already
+/// block-aligned remains unchanged.
+///
+/// # Panics
+///
+/// Panics if `block_size` is zero. The caller must ensure that the
+/// padded length is representable as `usize`.
+pub(crate) fn padded_len(len: usize, block_size: usize) -> usize {
+    len.div_ceil(block_size).max(1) * block_size
+}
+
 /// `Pad`: zero-pads `data` on the right to a positive multiple of `block_size`.
 ///
 /// The empty input is padded to one full block of zeroes, and input that is
 /// already a non-empty multiple of `block_size` is returned unchanged.
-pub(crate) fn pad(data: &[u8], block_size: usize) -> Vec<u8> {
-    let mut block_count = data.len().div_ceil(block_size);
-    if block_count == 0 {
-        block_count = 1;
-    }
-    let mut padded = vec![0u8; block_size * block_count];
-    padded[..data.len()].copy_from_slice(data);
-    padded
+pub(crate) fn pad(mut data: Vec<u8>, block_size: usize) -> Vec<u8> {
+    let target = padded_len(data.len(), block_size);
+
+    data.reserve(target - data.len());
+    data.resize(target, 0);
+
+    data
 }
 
 /// `Derive`: turns `value` into a padded key or customizer block.
@@ -80,24 +89,27 @@ pub(crate) fn derive_value<H: BlockSizeUser + Digest>(
 ) -> Zeroizing<Vec<u8>> {
     let block_size = H::block_size();
 
-    let mut derived: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+    let derived_len = if value.len() > block_size {
+        <H as Digest>::output_size()
+    } else {
+        value.len()
+    };
+
+    let target = derived_len.div_ceil(block_size).max(1) * block_size;
+
+    let mut derived = Zeroizing::new(Vec::with_capacity(target));
+
     if value.len() > block_size {
         let mut hashed = H::digest(value);
+
         derived.extend_from_slice(&hashed);
-        // Wipe the temporary digest output; `Zeroize` for slices performs
-        // volatile writes, so the wipe cannot be optimized away.
         hashed[..].zeroize();
     } else {
         derived.extend_from_slice(value);
     }
 
-    // `Pad` to a positive multiple of the block size, in place.
-    let mut target = derived.len().div_ceil(block_size) * block_size;
-    if target == 0 {
-        target = block_size;
-    }
     derived.resize(target, 0);
-
     derived[0] ^= tweak;
+
     derived
 }

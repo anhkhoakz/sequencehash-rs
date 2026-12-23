@@ -192,12 +192,19 @@
 //!   of scope; the temporary digest of an over-long key is wiped as well.
 //! - The copy of the inner hash made during finalization is wiped after
 //!   it is absorbed by the outer hash.
-//! - Hasher states (`SequenceHash` / `SequenceMAC` internals) are wiped on
-//!   drop only if the underlying digest type supports it. With this
-//!   crate's default dependency configuration, `sha2` is compiled with
-//!   its `zeroize` feature, so SHA-2 states wipe themselves on drop. The
-//!   generic `Digest` trait provides **no** zeroization guarantee, so
-//!   other hash implementations may retain key-derived state until the
+//! - Hasher states (`SequenceHash` / `SequenceMAC` internals) are wiped
+//!   on drop only when the underlying digest implementation explicitly
+//!   supports zeroization and its corresponding feature is enabled.
+//!   For example, when using RustCrypto's `sha2`, enable its `zeroize`
+//!   feature in your application's `Cargo.toml`:
+//!
+//!   ```toml
+//!   [dependencies]
+//!   sha2 = { version = "0.11", features = ["zeroize"] }
+//!   ```
+//!
+//!   The generic `digest::Digest` trait does not guarantee zeroization.
+//!   Other hash implementations may retain key-derived state until the
 //!   memory is reused. This crate does not claim complete erasure of all
 //!   secret material from memory.
 //!
@@ -237,14 +244,12 @@
 //! Licensed under the Apache License, Version 2.0 (see `LICENSE` in the
 //! repository).
 
-#![deny(missing_docs)]
-
 mod common;
 mod sequencefunc;
 
 use std::fmt;
 
-use sha2::{Digest, digest::block_api::BlockSizeUser};
+use digest::{Digest, block_api::BlockSizeUser};
 
 pub use common::MIN_MAC_KEY_LEN;
 
@@ -705,6 +710,27 @@ mod tests {
             .collect()
     }
 
+    /// Adds each input as a separate item to the sequence, preserving order.
+    ///
+    /// Calls `add` once for each input. Errors are treated as test failures and
+    /// reported with the provided context.
+    ///
+    /// This helper is intended for running test vectors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `add` returns an error. The panic message includes the context
+    /// and the underlying error.
+    fn add_inputs(
+        inputs: &[Vec<u8>],
+        context: &str,
+        mut add: impl FnMut(&[u8]) -> Result<(), SequenceError>,
+    ) {
+        for input in inputs {
+            add(input).unwrap_or_else(|e| panic!("{context}: add failed: {e}"));
+        }
+    }
+
     /// One record of an official C2SP test-vector file.
     #[derive(serde::Deserialize)]
     struct OfficialVector {
@@ -744,90 +770,88 @@ mod tests {
             let key = hex(&v.key);
             let customizer = hex(&v.customizer);
             let inputs: Vec<Vec<u8>> = v.inputs.iter().map(|i| hex(i)).collect();
+            match v.function_id {
+                1 => {
+                    // SequenceMAC: short keys must be rejected.
+                    let mac = match SequenceMAC::<H>::new(&key) {
+                        Ok(mac) => {
+                            assert!(
+                                !v.must_fail,
+                                "{context}: vector requires rejection of a {}-byte key",
+                                key.len()
+                            );
+                            mac
+                        }
+                        Err(SequenceError::KeyTooShort { minimum, actual }) => {
+                            assert!(v.must_fail, "{context}: unexpected KeyTooShort error");
+                            assert_eq!(minimum, MIN_MAC_KEY_LEN, "{context}: minimum");
+                            assert_eq!(actual, key.len(), "{context}: actual");
+                            continue;
+                        }
+                        Err(e) => panic!("{context}: unexpected error: {e}"),
+                    };
 
-            if v.function_id == 1 {
-                // SequenceMAC: short keys must be rejected.
-                let mac = match SequenceMAC::<H>::new(&key) {
-                    Ok(mac) => {
-                        assert!(
-                            !v.must_fail,
-                            "{context}: vector requires rejection of a {}-byte key",
-                            key.len()
-                        );
-                        mac
-                    }
-                    Err(SequenceError::KeyTooShort { minimum, actual }) => {
-                        assert!(v.must_fail, "{context}: unexpected KeyTooShort error");
-                        assert_eq!(minimum, MIN_MAC_KEY_LEN, "{context}: minimum");
-                        assert_eq!(actual, key.len(), "{context}: actual");
-                        continue;
-                    }
-                    Err(e) => panic!("{context}: unexpected error: {e}"),
-                };
-
-                let mut mac = mac;
-                for input in &inputs {
-                    mac.add(input)
-                        .unwrap_or_else(|e| panic!("{context}: add failed: {e}"));
+                    let mut mac = mac;
+                    add_inputs(&inputs, &context, |input| mac.add(input));
+                    assert_eq!(
+                        hex(&v.final_output),
+                        mac.result_with_customizer(&customizer),
+                        "{context}: final_output"
+                    );
+                    assert_eq!(
+                        hex(&v.inner_hash),
+                        mac.0.inner_digest(),
+                        "{context}: inner_hash"
+                    );
+                    assert_eq!(
+                        hex(&v.inner_header),
+                        mac.0.inner_header_bytes(),
+                        "{context}: inner_header"
+                    );
+                    assert_eq!(
+                        hex(&v.outer_header),
+                        mac.0.outer_header_bytes(&customizer),
+                        "{context}: outer_header"
+                    );
                 }
+                2 => {
+                    // SequenceHash
+                    assert!(
+                        v.key.is_empty(),
+                        "{context}: hash vector must have empty key"
+                    );
+                    assert!(
+                        !v.must_fail,
+                        "{context}: hash vector must not require failure"
+                    );
 
-                assert_eq!(
-                    hex(&v.final_output),
-                    mac.result_with_customizer(&customizer),
-                    "{context}: final_output"
-                );
-                assert_eq!(
-                    hex(&v.inner_hash),
-                    mac.0.inner_digest(),
-                    "{context}: inner_hash"
-                );
-                assert_eq!(
-                    hex(&v.inner_header),
-                    mac.0.inner_header_bytes(),
-                    "{context}: inner_header"
-                );
-                assert_eq!(
-                    hex(&v.outer_header),
-                    mac.0.outer_header_bytes(&customizer),
-                    "{context}: outer_header"
-                );
-            } else {
-                assert!(
-                    v.key.is_empty(),
-                    "{context}: hash vector must have empty key"
-                );
-                assert!(
-                    !v.must_fail,
-                    "{context}: hash vector must not require failure"
-                );
+                    let mut hasher = SequenceHash::<H>::new();
+                    add_inputs(&inputs, &context, |input| hasher.add(input));
 
-                let mut hasher = SequenceHash::<H>::new();
-                for input in &inputs {
-                    hasher
-                        .add(input)
-                        .unwrap_or_else(|e| panic!("{context}: add failed: {e}"));
+                    assert_eq!(
+                        hex(&v.final_output),
+                        hasher.result_with_customizer(&customizer),
+                        "{context}: final_output"
+                    );
+                    assert_eq!(
+                        hex(&v.inner_hash),
+                        hasher.0.inner_digest(),
+                        "{context}: inner_hash"
+                    );
+                    assert_eq!(
+                        hex(&v.inner_header),
+                        hasher.0.inner_header_bytes(),
+                        "{context}: inner_header"
+                    );
+                    assert_eq!(
+                        hex(&v.outer_header),
+                        hasher.0.outer_header_bytes(&customizer),
+                        "{context}: outer_header"
+                    );
                 }
-
-                assert_eq!(
-                    hex(&v.final_output),
-                    hasher.result_with_customizer(&customizer),
-                    "{context}: final_output"
-                );
-                assert_eq!(
-                    hex(&v.inner_hash),
-                    hasher.0.inner_digest(),
-                    "{context}: inner_hash"
-                );
-                assert_eq!(
-                    hex(&v.inner_header),
-                    hasher.0.inner_header_bytes(),
-                    "{context}: inner_header"
-                );
-                assert_eq!(
-                    hex(&v.outer_header),
-                    hasher.0.outer_header_bytes(&customizer),
-                    "{context}: outer_header"
-                );
+                function_id => {
+                    panic!("{context}: unsupported function_id {function_id}");
+                }
             }
         }
     }

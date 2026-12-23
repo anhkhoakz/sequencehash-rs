@@ -12,12 +12,13 @@
         url  = "https://c2sp.org/sequencehash"
 
 [dependencies]
-    sha2    = { version = "0.11", features = ["zeroize"] }
+    digest  = { version = "0.11", default-features = false, features = ["block-api"] }
     zeroize = "1.9"
 
 [dev-dependencies]
     serde      = { version = "1", features = ["derive"] }
     serde_json = "1"
+    sha2       = { version = "0.11", features = ["zeroize"] }
 
 [profile.release]
     lto           = "thin"
