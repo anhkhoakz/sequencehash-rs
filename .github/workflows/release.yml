@@ -86,10 +86,7 @@ jobs:
 
           mkdir -p dist
           cp "target/package/${package_name}-${package_version}.crate" dist/
-          (
-            cd dist
-            sha256sum *.crate > SHA256SUMS
-          )
+
 
       - name: Attest release assets
         uses: actions/attest@v4
@@ -101,7 +98,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$RELEASE_TAG" dist/*.crate dist/SHA256SUMS \
+          gh release create "$RELEASE_TAG" dist/*.crate \
             --draft \
             --verify-tag \
             --generate-notes
