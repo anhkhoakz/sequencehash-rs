@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "sequencehash"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ascon-hash256",
  "bash-hash",
