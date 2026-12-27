@@ -1,11 +1,13 @@
-//! Hashes the same sequence under different customization strings.
-//!
-//! Run with: `cargo run --example customizer`
-//!
-//! Customization strings are public domain-separation values: they bind
-//! a digest to a context (protocol name, version, round, ...) so that
-//! outputs computed in one context are invalid in another. They are not
-//! secrets and do not replace keys.
+/*!
+Hashes the same sequence under different customization strings.
+
+Run with: `cargo run --example customizer`
+
+Customization strings are public domain-separation values: they bind
+a digest to a context (protocol name, version, round, ...) so that
+outputs computed in one context are invalid in another. They are not
+secrets and do not replace keys.
+*/
 
 use sequencehash::{SequenceHash, SequenceMAC};
 use sha2::Sha256;

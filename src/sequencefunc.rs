@@ -2,8 +2,10 @@
 // SPDX-FileCopyrightText: 2026 anhkhoakz
 // SPDX-License-Identifier: Apache-2.0
 
-//! The shared `SequenceFunction` construction behind
-//! [`SequenceHash`](crate::SequenceHash) and [`SequenceMAC`](crate::SequenceMAC).
+/*!
+The shared `SequenceFunction` construction behind
+[`SequenceHash`](crate::SequenceHash) and [`SequenceMAC`](crate::SequenceMAC).
+*/
 
 use digest::{Digest, block_api::BlockSizeUser};
 use zeroize::Zeroize;
@@ -182,6 +184,7 @@ impl<H: BlockSizeUser + Clone + Digest> SequenceFunc<H> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
     use sha2::Sha256;
 
     use super::*;
@@ -274,5 +277,28 @@ mod tests {
         let key = [0x27u8; 32];
         let func: SequenceFunc<Sha256> = SequenceFunc::new(crate::common::FUNC_ID_SEQMAC, &key);
         assert_eq!(func.key_len, 32);
+    }
+
+    // A failed `add` never modifies the state, for arbitrary payloads.
+    proptest::proptest! {
+        #[test]
+        fn failed_add_never_modifies_state(
+            data in proptest::collection::vec(any::<u8>(), 0..256)
+        ) {
+            let mut func: SequenceFunc<Sha256> = SequenceFunc::new(FUNC_ID_SEQHSH, &[]);
+            func.count = u128::MAX;
+
+            let before = func.inner_digest();
+            prop_assert_eq!(func.add(&data).unwrap_err(), SequenceError::TooManyItems);
+            prop_assert_eq!(func.count, u128::MAX);
+            prop_assert_eq!(func.inner_digest(), before);
+
+            // The finalization inputs are unchanged as well.
+            prop_assert_eq!(func.result(), {
+                let mut reference: SequenceFunc<Sha256> = SequenceFunc::new(FUNC_ID_SEQHSH, &[]);
+                reference.count = u128::MAX;
+                reference.result()
+            });
+        }
     }
 }

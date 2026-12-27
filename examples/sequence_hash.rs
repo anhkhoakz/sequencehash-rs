@@ -1,9 +1,11 @@
-//! Hashes a sequence of record fields with SequenceHash.
-//!
-//! Run with: `cargo run --example sequence_hash`
-//!
-//! Each `add` call contributes one independent item; the boundaries
-//! between items are part of the hashed input.
+/*!
+Hashes a sequence of record fields with SequenceHash.
+
+Run with: `cargo run --example sequence_hash`
+
+Each `add` call contributes one independent item; the boundaries
+between items are part of the hashed input.
+*/
 
 use sequencehash::SequenceHash;
 use sha2::Sha256;

@@ -1,10 +1,12 @@
-//! Computes and verifies a SequenceMAC tag over a sequence of items.
-//!
-//! Run with: `cargo run --example sequence_mac`
-//!
-//! SECURITY: the key below is a fixed demonstration value. Never ship
-//! hardcoded keys; generate real keys with a CSPRNG (for example via
-//! the `rand` crate or your OS entropy source) and keep them secret.
+/*!
+Computes and verifies a SequenceMAC tag over a sequence of items.
+
+Run with: `cargo run --example sequence_mac`
+
+SECURITY: the key below is a fixed demonstration value. Never ship
+hardcoded keys; generate real keys with a CSPRNG (for example via
+the `rand` crate or your OS entropy source) and keep them secret.
+*/
 
 use sequencehash::{MIN_MAC_KEY_LEN, SequenceError, SequenceMAC};
 use sha2::Sha256;
@@ -41,14 +43,20 @@ fn main() {
     let tag = mac.result();
     println!("tag ({} bytes): {}", tag.len(), hex(&tag));
 
-    // Verifying a tag requires a constant-time comparison in production
-    // code (e.g. `subtle::ConstantTimeEq`); a plain `==` is used here
-    // only for demonstration.
-    let recomputed = mac.result();
-    if tag == recomputed {
-        println!("tag verified");
-    } else {
-        eprintln!("tag mismatch");
-        std::process::exit(1);
+    // `verify` compares the recomputed tag against the expected one in
+    // constant time (via `subtle::ConstantTimeEq`), so callers never
+    // need to compare tags themselves with `==`.
+    match mac.verify(&tag) {
+        Ok(()) => println!("tag verified"),
+        Err(e) => {
+            eprintln!("tag verification failed: {e}");
+            std::process::exit(1);
+        }
     }
+
+    // A tampered tag is rejected with `SequenceError::TagMismatch`.
+    let mut tampered = tag.clone();
+    tampered[0] ^= 0x01;
+    assert_eq!(mac.verify(&tampered), Err(SequenceError::TagMismatch));
+    println!("tampered tag correctly rejected");
 }

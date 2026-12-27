@@ -1,11 +1,13 @@
-//! Hashes one sequence with several underlying hash functions.
-//!
-//! Run with: `cargo run --example multiple_hashes`
-//!
-//! SequenceHash is generic over the underlying digest. The type
-//! parameter selects the hash function; the construction, item
-//! semantics, and API stay identical. The digest length always equals
-//! the output length of the chosen hash.
+/*!
+Hashes one sequence with several underlying hash functions.
+
+Run with: `cargo run --example multiple_hashes`
+
+SequenceHash is generic over the underlying digest. The type
+parameter selects the hash function; the construction, item
+semantics, and API stay identical. The digest length always equals
+the output length of the chosen hash.
+*/
 
 use sequencehash::SequenceHash;
 use sha2::{Sha256, Sha512, Sha512_256};

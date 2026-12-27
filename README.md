@@ -5,8 +5,9 @@ Rust implementation of **SequenceHash** and **SequenceMAC** — unambiguous, len
 ## Status and compatibility
 
 - Implements C2SP SequenceHash **v1.0.0** (`F_SEQHSH = 2`, `F_SEQMAC = 1`).
-- Edition 2024; built and tested with Rust 1.100+.
+- Edition 2024; built and tested with Rust 1.88+.
 - Tested against all official SHA-256 and SHA-512 [CCTV test vectors](https://github.com/C2SP/CCTV/tree/main/sequencehash) (1,536 vectors, including intermediate values).
+- SHA-512/256, SHA3-256, and BLAKE2b-512 have no official vectors; they are covered by vectors generated from an [independent Python reference implementation](tests/reference/sequencehash_ref.py) of the specification, validated against the spec's two worked examples.
 
 ## Overview
 
@@ -22,10 +23,10 @@ Both functions are generic over the underlying hash function — this crate is a
 
 ## Features
 
-- Generic underlying digest (`digest` 0.11): tested with `sha2::Sha256`, `sha2::Sha512`, `sha2::Sha512_256`.
+- Generic underlying digest (`digest` 0.11): tested against every maintained RustCrypto hash crate — SHA-2 (`sha2`), SHA-3 (`sha3`), BLAKE2 (`blake2`), Ascon (`ascon-hash256`), BASH (`bash-hash`), BelT (`belt-hash`), FSB (`fsb`), Groestl (`groestl`), JH (`jh`), Kupyna (`kupyna`), RIPEMD (`ripemd`), SHABAL (`shabal`), Skein (`skein`), SM3 (`sm3`), and Whirlpool (`whirlpool`) — see [`tests/digest_compat.rs`](tests/digest_compat.rs).
 - Multiple independent input items with significant boundaries.
 - Customization strings for domain separation.
-- Keyed SequenceMAC with enforced 32-byte minimum key length.
+- Keyed SequenceMAC with enforced 32-byte minimum key length and constant-time tag verification (`SequenceMAC::verify`).
 - `reset()` support for reusing hashers.
 - Fallible operations return `Result` — no panics in the public API.
 - Zeroization of derived key material (see [Security considerations](#security-considerations)).
@@ -34,7 +35,7 @@ Both functions are generic over the underlying hash function — this crate is a
 
 ```toml
 [dependencies]
-sequencehash = "0.1"
+sequencehash = "0.2"
 sha2 = "0.11"
 ```
 
@@ -56,11 +57,13 @@ assert_eq!(digest.len(), 32);
 
 Select the hash function with the type parameter. The digest length always equals the output length of the chosen hash:
 
-| Underlying hash    | Output size | Block size |
-| ------------------ | ----------- | ---------- |
-| `sha2::Sha256`     | 32 bytes    | 64 bytes   |
-| `sha2::Sha512`     | 64 bytes    | 128 bytes  |
-| `sha2::Sha512_256` | 32 bytes    | 128 bytes  |
+| Underlying hash      | Output size | Block size |
+| -------------------- | ----------- | ---------- |
+| `sha2::Sha256`       | 32 bytes    | 64 bytes   |
+| `sha2::Sha512`       | 64 bytes    | 128 bytes  |
+| `sha2::Sha512_256`   | 32 bytes    | 128 bytes  |
+| `sha3::Sha3_256`     | 32 bytes    | 136 bytes  |
+| `blake2::Blake2b512` | 64 bytes    | 128 bytes  |
 
 Requirements for `H`: it must be a _secure_ hash from the `digest` 0.11 ecosystem implementing `BlockSizeUser + Clone + Digest`. The security of the construction is that of `H` — do not use broken or legacy hashes (MD5, SHA-1, ...). This crate does not reject them; selection is the caller's responsibility. See the crate documentation for the full algorithm-selection policy.
 
@@ -108,10 +111,31 @@ mac.add(b"body").unwrap();
 
 let tag = mac.result();
 
-// Verification needs a constant-time comparison in production
-// (e.g. subtle::ConstantTimeEq); plain == shown for brevity.
-assert_eq!(tag, mac.result());
+// `verify` compares tags in constant time (via `subtle::ConstantTimeEq`).
+// Never compare tags with plain `==` — it leaks where they differ.
+assert!(mac.verify(&tag).is_ok());
+
+// A modified tag is rejected with `TagMismatch`.
+let mut forged = tag.clone();
+forged[0] ^= 0x01;
+assert_eq!(mac.verify(&forged), Err(SequenceError::TagMismatch));
+
+// A wrong-length tag is rejected with `TagLengthMismatch`.
+assert!(matches!(
+    mac.verify(&tag[..16]),
+    Err(SequenceError::TagLengthMismatch { .. })
+));
+
+// Verification under a customization string:
+let tagged = mac.result_with_customizer(b"protocol-v1");
+assert!(mac.verify_with_customizer(b"protocol-v1", &tagged).is_ok());
+assert_eq!(
+    mac.verify_with_customizer(b"protocol-v2", &tagged),
+    Err(SequenceError::TagMismatch)
+);
 ```
+
+`SequenceMAC` deliberately does not implement `Clone`: a clone would duplicate the running hash state, which contains key-derived material. Create a fresh `SequenceMAC` with the key instead (`SequenceHash`, being unkeyed, is `Clone`).
 
 Keys shorter than 32 bytes are rejected with `SequenceError::KeyTooShort`:
 
@@ -144,6 +168,7 @@ The public API never panics on invalid input:
 
 - `SequenceMAC::new` → `Err(SequenceError::KeyTooShort { minimum, actual })` for keys under 32 bytes.
 - `add` → `Err(SequenceError::TooManyItems)` after `2^128 - 1` items; the hasher state is left unchanged.
+- `verify` / `verify_with_customizer` → `Err(SequenceError::TagLengthMismatch { expected, actual })` for a wrong-length tag, `Err(SequenceError::TagMismatch)` for a differing tag; the hasher is left unchanged.
 
 `SequenceError` implements `Display` and `std::error::Error`.
 
@@ -152,8 +177,9 @@ The public API never panics on invalid input:
 - **Algorithm selection.** Security is that of the underlying hash. Prefer SHA-256/SHA-512-class hashes with ≥ 32-byte outputs; long output alone does not guarantee security if the hash is broken. For SequenceMAC the effective security is bounded by the output length `L`, regardless of key length.
 - **Keys.** Generate SequenceMAC keys with a CSPRNG; never hardcode them; keep them confidential and manage their lifecycle. When `L > 32`, the specification recommends keys of length `L`.
 - **Customization strings** are public, not secrets; they do not replace keys.
-- **Constant time.** Not guaranteed: underlying digest implementations are not audited here, and this crate performs no tag comparison — use a constant-time compare when verifying tags.
-- **Zeroization.** Derived key blocks and a temporary inner-hash copy are wiped with `zeroize::Zeroizing`. Hasher states are wiped on drop only if the underlying digest supports it; with the default dependency configuration (`sha2` with its `zeroize` feature) SHA-2 states wipe on drop. The generic `Digest` trait gives no such guarantee for other hashes, and complete memory erasure is not claimed.
+- **Constant time.** Tag *verification* is constant-time: `SequenceMAC::verify` and `verify_with_customizer` compare tags with `subtle::ConstantTimeEq`. The rest of the crate does not claim constant-time operation — underlying digest implementations are not audited here. If you compare tags yourself, use a constant-time comparison; never ordinary `==`.
+- **Cloning.** `SequenceMAC` does not implement `Clone`: a clone would duplicate key-derived hash state, increasing the secret material in memory until each copy is dropped. `SequenceHash` (unkeyed) is `Clone`.
+- **Zeroization.** Derived key blocks and a temporary inner-hash copy are wiped with `zeroize::Zeroizing`; the tag computed during `verify` is held in a `Zeroizing` buffer until compared. Hasher states are wiped on drop only if the underlying digest supports it; with the default dependency configuration (`sha2` with its `zeroize` feature) SHA-2 states wipe on drop. The generic `Digest` trait gives no such guarantee for other hashes, and complete memory erasure is not claimed.
 - **Not a swiss army knife.** SequenceMAC is not a password hash, signature scheme, encryption, or key exchange.
 
 Full details are in the crate-level documentation (`cargo doc --open`).
@@ -163,7 +189,7 @@ Full details are in the crate-level documentation (`cargo doc --open`).
 - Specification: <https://c2sp.org/sequencehash> (v1.0.0).
 - Function indicators, header blocks, `EncodeMSBF`/`EncodeLSBF`/`Pad`/`Derive`, key tweaks (`0x55`/`0xaa`), item counting, and output-length commitment follow the specification exactly.
 - Optional features not implemented (documented deviations): aggregated input-length tracking (spec MAY), runtime warnings (spec SHOULDs), and rejection of short hashes (spec MAY). Short hashes are not rejected but are discouraged.
-- No official CCTV vectors exist for SHA-512/256; that variant is covered by functional tests only.
+- No official CCTV vectors exist for SHA-512/256, SHA3-256, or BLAKE2b-512; these variants are covered by vectors generated from an [independent Python reference implementation](tests/reference/sequencehash_ref.py) written from the specification and validated against both official worked examples.
 
 ## Testing
 
@@ -173,6 +199,12 @@ cargo test --doc           # documentation tests
 ```
 
 The official test vectors live in `tests/vectors/` and are checked end-to-end _and_ at the intermediate level (inner hash, inner/outer headers) for every applicable vector.
+
+Additional coverage:
+
+- **Reference vectors** for SHA-512/256, SHA3-256, and BLAKE2b-512 (`tests/vectors/ref_*.json`) are generated by `tests/reference/sequencehash_ref.py`, an independent implementation of the specification in Python that first reproduces the spec's two official worked examples. Regenerate with `python3 tests/reference/sequencehash_ref.py`.
+- **Behavioral compatibility tests** (`tests/digest_compat.rs`) exercise item boundaries, customization, `reset`, MAC verification, and cross-algorithm domain separation for every supported RustCrypto digest — one test per crate.
+- **Property-based tests** (`tests/properties.rs`, `src/common.rs`, `src/sequencefunc.rs`) use `proptest` to check invariants over arbitrary inputs: boundary sensitivity, customizer separation, `reset` equivalence, deterministic MACs, failure atomicity, and the encoding/padding/derivation helpers.
 
 ## License
 

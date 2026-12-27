@@ -7,6 +7,9 @@
     documentation = "https://docs.rs/sequencehash"
     repository    = "https://github.com/anhkhoakz/sequencehash-rs"
     license       = "Apache-2.0"
+    keywords      = ["cryptography", "hash", "mac", "sequencehash"]
+    categories    = ["cryptography"]
+    exclude       = ["AGENTS.md"]
 
     [package.metadata.upstream]
         name = "C2SP SequenceHash"
@@ -14,12 +17,28 @@
 
 [dependencies]
     digest  = { version = "0.11", default-features = false, features = ["block-api"] }
+    subtle  = "2.6"
     zeroize = "1.9"
 
 [dev-dependencies]
-    serde      = { version = "1", features = ["derive"] }
-    serde_json = "1"
-    sha2       = { version = "0.11", features = ["zeroize"] }
+    ascon-hash256 = "0.1"
+    bash-hash     = "0.1"
+    belt-hash     = "0.2"
+    blake2        = "0.11"
+    fsb           = "0.2"
+    groestl       = "0.11"
+    jh            = "0.2"
+    kupyna        = "0.1"
+    proptest      = "1.12"
+    ripemd        = "0.2"
+    serde         = { version = "1", features = ["derive"] }
+    serde_json    = "1"
+    sha2          = { version = "0.11", features = ["zeroize"] }
+    sha3          = "0.12"
+    shabal        = "0.5"
+    skein         = "0.2"
+    sm3           = "0.5"
+    whirlpool     = "0.11"
 
 [profile.release]
     lto           = "thin"
