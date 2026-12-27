@@ -1,6 +1,6 @@
 [package]
     name          = "sequencehash"
-    version       = "0.2.0"
+    version       = "0.2.1"
     edition       = "2024"
     rust-version  = "1.88"
     description   = "SequenceHash and SequenceMAC: unambiguous hashing and MACing of sequences of bytestrings (C2SP)"
